@@ -89,6 +89,11 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def json_sha256(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def load_json(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
@@ -191,6 +196,21 @@ def provenance_summary(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         "download_bytes": sum(entry["size"] for entry in source["files"]),
         "limit": source["limit"],
     } for source in manifest["sources"]]
+
+
+def resolve_sources(manifest: dict[str, Any], production_eligible_only: bool
+                    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Filter restricted sources before any download planning or collection."""
+    if not production_eligible_only:
+        return manifest, []
+    eligible = [source for source in manifest["sources"] if source["production_eligible"]]
+    excluded = [source for source in manifest["sources"] if not source["production_eligible"]]
+    if not eligible:
+        raise ValueError("manifest has no production-eligible sources")
+    return {**manifest, "sources": eligible}, [{
+        "id": source["id"], "use_policy": source["use_policy"],
+        "policy_reason": source["policy_reason"],
+    } for source in excluded]
 
 
 def base_receipt(mode: str, manifest_path: Path, manifest: dict[str, Any],
@@ -396,21 +416,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--receipt", type=Path, default=DEFAULT_RECEIPT)
     parser.add_argument("--overwrite", action="store_true", help="replace only output and receipt")
-    parser.add_argument(
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument(
         "--personal-evaluation-only",
         action="store_true",
         help="acknowledge that restricted-license sources make the corpus non-production",
+    )
+    policy.add_argument(
+        "--production-eligible-only",
+        action="store_true",
+        help="exclude all restricted sources before planning or downloading",
     )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    manifest, exclusions = load_json(args.manifest), load_json(args.exclusions)
-    validate_manifest(manifest)
+    source_manifest, exclusions = load_json(args.manifest), load_json(args.exclusions)
+    validate_manifest(source_manifest)
+    manifest, filtered_sources = resolve_sources(source_manifest, args.production_eligible_only)
     exclusion_hashes = load_exclusion_hashes(exclusions)
     mode = "apply" if args.apply else "manifest-only" if args.manifest_only else "dry-run"
     receipt = base_receipt(mode, args.manifest, manifest, args.exclusions, exclusions)
+    if args.production_eligible_only:
+        receipt.update({
+            "source_mode": "production-eligible-only",
+            "resolved_manifest_sha256": json_sha256(manifest),
+            "filtered_sources": filtered_sources,
+        })
     if not args.apply:
         print(json.dumps(receipt, sort_keys=True))
         return 0

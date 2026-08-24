@@ -135,6 +135,98 @@ class CollectPromptsTests(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertFalse(receipt.exists())
 
+    def test_production_only_plan_and_apply_use_exact_eligible_source_set(self) -> None:
+        manifest = MODULE.load_json(MODULE.DEFAULT_MANIFEST)
+        eligible = [source for source in manifest["sources"] if source["production_eligible"]]
+        expected_ids = {"ultrachat", "magicoder", "gsm8k"}
+        expected_bytes = sum(entry["size"] for source in eligible for entry in source["files"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output, receipt = root / "out.jsonl", root / "receipt.json"
+            argv = [
+                str(SCRIPT), "--production-eligible-only",
+                "--output", str(output), "--receipt", str(receipt),
+            ]
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(MODULE, "collect", side_effect=AssertionError("dry run downloaded")),
+                contextlib.redirect_stdout(stdout),
+            ):
+                self.assertEqual(MODULE.main(), 0)
+            plan = json.loads(stdout.getvalue())
+            self.assertTrue(plan["production_eligible"])
+            self.assertEqual(plan["corpus_use_policy"], "production-eligible")
+            self.assertEqual(plan["source_mode"], "production-eligible-only")
+            self.assertEqual({source["id"] for source in plan["sources"]}, expected_ids)
+            self.assertEqual(plan["source_count"], 3)
+            self.assertEqual(plan["planned_prompt_limit"], 3900)
+            self.assertEqual(plan["planned_download_bytes"], expected_bytes)
+            self.assertEqual(
+                {source["id"] for source in plan["filtered_sources"]},
+                {"da-instruction", "reasoning-v1", "skolegpt"},
+            )
+            self.assertEqual(plan["restricted_sources"], [])
+
+            rows = [{
+                "id": 0, "src": "gsm8k", "split": "test", "think": True,
+                "dataset_revision": "a" * 40, "content_sha256": "b" * 64,
+                "messages": messages("production eligible fixture prompt"),
+            }]
+            counts = {"sources": {"gsm8k": {"adapted": 1}}, "splits": {"test": 1}}
+            argv.insert(1, "--apply")
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(MODULE, "collect", return_value=(rows, counts)) as collect,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(MODULE.main(), 0)
+            resolved = collect.call_args.args[0]
+            self.assertEqual({source["id"] for source in resolved["sources"]}, expected_ids)
+            written = json.loads(receipt.read_text())
+            self.assertTrue(written["production_eligible"])
+            self.assertTrue(written["data_written"])
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+
+    def test_production_filter_prevents_restricted_download_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            eligible_file = root / "eligible.jsonl"
+            eligible_file.write_text(
+                json.dumps({"problem": "Write a complete production fixture function."}) + "\n",
+                encoding="utf-8",
+            )
+            common = {
+                "adapter": "magicoder", "limit": 1, "revision": "a" * 40,
+                "use_policy": "production-eligible", "policy_reason": "fixture",
+            }
+            eligible = {
+                **common, "id": "eligible", "repo_id": "owner/eligible",
+                "production_eligible": True,
+                "files": [{"path": eligible_file.name, "size": eligible_file.stat().st_size,
+                           "sha256": MODULE.file_sha256(eligible_file)}],
+            }
+            restricted = {
+                **common, "id": "restricted", "repo_id": "owner/restricted",
+                "production_eligible": False, "use_policy": "personal-evaluation-only",
+                "files": [{"path": "restricted-never-request.jsonl", "size": 1,
+                           "sha256": "0" * 64}],
+            }
+            manifest = {
+                "selection_seed": "seed", "sources": [eligible, restricted],
+            }
+            resolved, excluded = MODULE.resolve_sources(manifest, True)
+            with mock.patch("huggingface_hub.snapshot_download", return_value=str(root)) as download:
+                rows, counts = MODULE.collect(resolved, set(), root / "cache")
+            download.assert_called_once_with(
+                "owner/eligible", repo_type="dataset", revision="a" * 40,
+                allow_patterns=["eligible.jsonl"], local_dir=root / "cache" / "eligible" / ("a" * 40),
+            )
+            self.assertEqual([entry["id"] for entry in excluded], ["restricted"])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(set(counts["sources"]), {"eligible"})
+
     def test_apply_writes_private_secret_free_receipt_and_preserves_existing_output(self) -> None:
         fixture_rows = [{
             "id": 0, "src": "fixture", "split": "train", "think": False,

@@ -70,6 +70,19 @@ The acknowledgement does not make those sources production-eligible. A future
 production corpus must resolve their provenance or remove them in a reviewed
 manifest revision; the receipt will then derive a production-eligible status.
 
+Alternatively, `--production-eligible-only` deterministically removes every
+restricted source before calculating the download plan or calling the downloader:
+
+```bash
+$V drafter/collect_prompts.py --production-eligible-only
+$V drafter/collect_prompts.py --apply --production-eligible-only
+```
+
+The receipt records the full manifest hash, resolved eligible-manifest hash,
+exact included and filtered source sets, planned bytes, and prompt ceiling. This
+mode needs no personal-evaluation acknowledgement and marks the aggregate corpus
+production-eligible; the original mixed-corpus path and behavior remain available.
+
 Apply mode verifies every downloaded file against the manifest before parsing.
 It normalizes Unicode and line endings without collapsing prose/code whitespace,
 deduplicates canonical conversations by SHA-256, applies deterministic source
