@@ -38,10 +38,69 @@ Everything here runs on the 3090 in the serving venv; ~6 h of GPU time end to en
 
 ## Pipeline
 
+### Frozen selector-data intake
+
+`collect_prompts.py` is also the source-controlled intake stage for AEON-targeted
+DFlash selector adaptation. Its default is a bounded, network-free dry run:
+
 ```bash
 V=venv/bin/python
-$V drafter/collect_prompts.py                 # 6.8k prompts: UltraChat, Magicoder, syvai/da-instruction,
-                                              #   syvai/reasoning-v1, skolegpt-instruct, GSM8K; 45% thinking on
+$V drafter/collect_prompts.py
+$V drafter/collect_prompts.py --manifest-only
+```
+
+The plan comes from `selector_sources.json`. Every dataset is pinned to an exact
+40-character revision and exact file path, size, SHA-256, dataset-card license
+value, and source URL. A missing dataset-card license is represented as `null`
+with `dataset-card-missing`; it is not silently relabeled. `da-instruction` and
+`reasoning-v1` therefore remain personal-evaluation-only pending provenance,
+and skolegpt remains personal-evaluation-only under CC-BY-NC-4.0. Their presence
+makes the whole mixed corpus non-production. Both the per-source and aggregate
+status are explicit in every plan/receipt. The current pinned download ceiling
+is reported before collection.
+
+Collection is explicit and refuses to replace existing generated data unless
+`--overwrite` is supplied:
+
+```bash
+$V drafter/collect_prompts.py --apply --personal-evaluation-only
+```
+
+The acknowledgement does not make those sources production-eligible. A future
+production corpus must resolve their provenance or remove them in a reviewed
+manifest revision; the receipt will then derive a production-eligible status.
+
+Apply mode verifies every downloaded file against the manifest before parsing.
+It normalizes Unicode and line endings without collapsing prose/code whitespace,
+deduplicates canonical conversations by SHA-256, applies deterministic source
+selection, and freezes a source-stratified 60/20/20 train/validation/test split.
+The split is assigned at prompt level, so no turns from one conversation cross
+partitions. Thinking-mode assignment is independently hash-derived.
+
+`fixture_exclusions.json` reserves exact normalized prompt hashes from the local
+speed suite, Agent Fabric synthesis/copy speed fixtures, Pi harness tasks, the
+quality battery, and long-context LABD tasks. It also records evaluation-only
+dataset/corpus provenance. Refresh those hashes deliberately when an upstream
+fixture changes; do not learn from evaluation trajectories or generated context
+corpora. Both the canonical conversation and each individual user turn are
+checked, so wrapping a reserved fixture in chat history cannot evade exclusion.
+The output retains only public dataset messages plus provenance hashes.
+The private receipt contains counts, pinned revisions, file/manifest hashes, and
+split totals—not prompts, cache paths, environment values, credentials, or HTTP
+headers. Dry-run and manifest-only modes write nothing and perform no downloads.
+
+Run the CPU-only checks with:
+
+```bash
+$V drafter/tests/test_collect_prompts.py
+```
+
+The downstream generation/capture commands below continue to consume
+`drafter/data/prompts.jsonl`; existing data is left untouched by default.
+
+```bash
+V=venv/bin/python
+$V drafter/collect_prompts.py --apply --personal-evaluation-only  # 6.8k ceiling; policy above
 VLLM_MARLIN_INPUT_DTYPE=int8 VLLM_MARLIN_INT8_INCLUDE_RE=mlp $V drafter/gen_data.py   # 2.2 h, 5.4M output tokens
 $V drafter/capture.py                         # 1.7 h: hidden states of every token (74 GB memmap), in-process
                                               #   vLLM hook on GPUModelRunner._model_forward

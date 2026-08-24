@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "normalization": "nfkc-lines-v1",
+  "selection_seed": "aeon-dflash-selector-v1",
+  "split": {"train": 60, "validation": 20, "test": 20},
+  "sources": [
+    {
+      "id": "ultrachat", "repo_id": "HuggingFaceH4/ultrachat_200k",
+      "revision": "8049631c405ae6576f93f445c6b8166f76f5505a",
+      "homepage": "https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k",
+      "license": "mit", "license_evidence": "dataset-card", "use_policy": "production-eligible", "production_eligible": true, "policy_reason": "MIT license declared by pinned dataset card", "adapter": "ultrachat", "limit": 2300,
+      "files": [
+        {"path": "data/train_sft-00000-of-00003-a3ecf92756993583.parquet", "size": 243999189, "sha256": "afa8fa7426081b2a0e732fb50dbb5cd402a28ad5f0dbe66c0d996d63e7220727"},
+        {"path": "data/train_sft-00001-of-00003-0a1804bcb6ae68c6.parquet", "size": 243897199, "sha256": "c8230190bc8b29084c974ff32f05589b458fad1908fc4b2fb2b9e1e9f7921f03"},
+        {"path": "data/train_sft-00002-of-00003-ee46ed25cfae92c6.parquet", "size": 244131731, "sha256": "6fe7d2a5e95cf660f972ecaf304aa5632d7f53384e4b0e0d0f44d9c96733c03e"}
+      ]
+    },
+    {
+      "id": "magicoder", "repo_id": "ise-uiuc/Magicoder-OSS-Instruct-75K",
+      "revision": "5f839b1f368a76b161028bb9edff055db34022b2",
+      "homepage": "https://huggingface.co/datasets/ise-uiuc/Magicoder-OSS-Instruct-75K",
+      "license": "mit", "license_evidence": "dataset-card", "use_policy": "production-eligible", "production_eligible": true, "policy_reason": "MIT license declared by pinned dataset card", "adapter": "magicoder", "limit": 1100,
+      "files": [{"path": "data-oss_instruct-decontaminated.jsonl", "size": 203201169, "sha256": "f988f14d3516a9f958eeea310f63903727c6d3463bc9cb435288b6ca4bb09cf9"}]
+    },
+    {
+      "id": "da-instruction", "repo_id": "syvai/da-instruction",
+      "revision": "802cd575b114fe4ef5f6d887e0bed7d9f293fc75",
+      "homepage": "https://huggingface.co/datasets/syvai/da-instruction",
+      "license": null, "license_evidence": "dataset-card-missing", "use_policy": "personal-evaluation-only", "production_eligible": false, "policy_reason": "dataset card declares no license; provenance must be resolved before production use", "adapter": "da_instruction", "limit": 1100,
+      "files": [{"path": "data/train-00000-of-00001.parquet", "size": 6186914, "sha256": "61e0c99dbeabb7451a2cee7158ff50a2bc7cecad3eaa16b5ad73e5dc401c48fb"}]
+    },
+    {
+      "id": "reasoning-v1", "repo_id": "syvai/reasoning-v1",
+      "revision": "f38183d396fd2e0c852fdd63397a71d36a5d92f5",
+      "homepage": "https://huggingface.co/datasets/syvai/reasoning-v1",
+      "license": null, "license_evidence": "dataset-card-missing", "use_policy": "personal-evaluation-only", "production_eligible": false, "policy_reason": "dataset card declares no license; provenance must be resolved before production use", "adapter": "reasoning", "limit": 800,
+      "files": [
+        {"path": "data/train-00000-of-00003.parquet", "size": 184108444, "sha256": "adb6c5119cca0589dddbf425bbc9e0b9c34db6e4cbe00d263acadf9479b36930"},
+        {"path": "data/train-00001-of-00003.parquet", "size": 182362879, "sha256": "3956245f30e3e2355825b693876c9e332cad7f512e186a856671ad31089ced29"},
+        {"path": "data/train-00002-of-00003.parquet", "size": 183222798, "sha256": "e4acef65b14b4752e4ab8f072d369121429bd90f0f15027678fb3abc91303cd0"}
+      ]
+    },
+    {
+      "id": "skolegpt", "repo_id": "kobprof/skolegpt-instruct",
+      "revision": "c6152f131033494a9e6ef044ff5626900296ab4c",
+      "homepage": "https://huggingface.co/datasets/kobprof/skolegpt-instruct",
+      "license": "cc-by-nc-4.0", "license_evidence": "dataset-card", "use_policy": "personal-evaluation-only", "production_eligible": false, "policy_reason": "CC-BY-NC-4.0 is restricted to non-commercial evaluation unless separately cleared", "adapter": "skolegpt", "limit": 1000,
+      "files": [{"path": "data/train-00000-of-00001.parquet", "size": 20566256, "sha256": "b636b8795a785655fb661ebb85b1909242fb7591b5551a85ac8f409211d35078"}]
+    },
+    {
+      "id": "gsm8k", "repo_id": "openai/gsm8k",
+      "revision": "740312add88f781978c0658806c59bc2815b9866",
+      "homepage": "https://huggingface.co/datasets/openai/gsm8k",
+      "license": ["mit"], "license_evidence": "dataset-card", "use_policy": "production-eligible", "production_eligible": true, "policy_reason": "MIT license declared by pinned dataset card", "adapter": "gsm8k", "limit": 500,
+      "files": [{"path": "main/train-00000-of-00001.parquet", "size": 2306545, "sha256": "ea82612ea9582142387730c793eb67d3b12849002bc0b7fa6f8efafa7351419d"}]
+    }
+  ]
+}
