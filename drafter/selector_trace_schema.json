@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "trace_schema": "aeon-dflash-selector-trace-v1",
+  "prompt_text_forbidden": true,
+  "record_axis": "one speculative target step",
+  "arrays": {
+    "prompt_id": {"dtype": "int64", "shape": ["N"], "semantics": "stable corpus prompt id"},
+    "source_id": {"dtype": "uint16", "shape": ["N"], "semantics": "index into manifest sources"},
+    "split_id": {"dtype": "uint8", "shape": ["N"], "semantics": "0=train, 1=validation, 2=test"},
+    "temperature": {"dtype": "float32", "shape": ["N"], "semantics": "request sampling temperature"},
+    "step_index": {"dtype": "int32", "shape": ["N"], "semantics": "zero-based step within prompt"},
+    "anchor_token_id": {"dtype": "int32", "shape": ["N"], "semantics": "accepted context token before slot zero"},
+    "hidden_bf16_bits": {"dtype": "uint16", "shape": ["N", 3, 5120], "semantics": "raw selector hidden states as BF16 bits"},
+    "candidate_ids": {"dtype": "int32", "shape": ["N", 3, 16], "semantics": "unary top-k ids by draft slot"},
+    "unary_logits": {"dtype": "float16", "shape": ["N", 3, 16], "semantics": "unary candidate logits before selector edge term"},
+    "selector_scores": {"dtype": "float32", "shape": ["N", 3, 16, 16], "semantics": "coherent predecessor-to-successor edge scores"},
+    "proposal_logprobs": {"dtype": "float32", "shape": ["N", 3, 16], "semantics": "realized neural proposal log probabilities, lookup disabled"},
+    "target_candidate_logprobs": {"dtype": "float32", "shape": ["N", 3, 16], "semantics": "target log probabilities for candidate ids under the accepted prefix"},
+    "selected_token_ids": {"dtype": "int32", "shape": ["N", 3], "semantics": "selector path token ids"},
+    "target_token_ids": {"dtype": "int32", "shape": ["N", 3], "semantics": "target continuation token ids under the accepted prefix"},
+    "valid_slots": {"dtype": "uint8", "shape": ["N", 3], "semantics": "one only where target labels are valid through first rejection"},
+    "accepted_count": {"dtype": "uint8", "shape": ["N"], "semantics": "verifier-accepted neural draft tokens"}
+  },
+  "manifest_required": [
+    "trace_schema", "corpus_manifest_sha256", "corpus_receipt_sha256", "corpus_use_policy",
+    "target_checkpoint", "draft_checkpoint", "capture_config_sha256", "sources", "splits", "shards"
+  ],
+  "shard_contract": "each shard is a directory of uncompressed .npy files; manifest records exact relative path, dtype, shape, byte size, and sha256"
+}

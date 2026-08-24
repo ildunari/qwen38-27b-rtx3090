@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "experiment_id": "aeon-dflash-hidden-projection-r16-v1",
+  "model_requirements": {
+    "architecture": "DFlash2DraftModel",
+    "target_tensor": "candidate_selector.hidden_projection.weight",
+    "target_shape": [256, 5120],
+    "target_dtype": "BF16",
+    "hidden_size": 5120,
+    "selector_rank": 256,
+    "selector_top_k": 16,
+    "block_size": 8,
+    "target_layer_ids": [5, 19, 33, 47, 61],
+    "must_be_quantization_ignored": true
+  },
+  "capture": {
+    "verify_depth": 3,
+    "selector_top_k": 16,
+    "lookup_policy": "off",
+    "temperatures": [0.0, 1.0],
+    "max_output_tokens": 256,
+    "prompt_text_forbidden": true
+  },
+  "oracle_gates": {
+    "greedy_hard_tail_quantile": 0.25,
+    "greedy_hard_tail_min_accepted_per_step": 2.46,
+    "greedy_hard_tail_min_relative_oracle_gain": 0.20,
+    "sampled_hard_tail_min_expected_accepted_per_step": 2.29,
+    "minimum_prompt_count_per_temperature": 8
+  },
+  "training": {
+    "adapter": "lora",
+    "rank": 16,
+    "alpha": 16.0,
+    "dropout": 0.0,
+    "seeds": [17, 29, 43],
+    "epochs_max": 3,
+    "learning_rate": 0.0001,
+    "weight_decay": 0.0,
+    "optimizer": "adamw",
+    "optimizer_betas": [0.9, 0.999],
+    "optimizer_eps": 1e-8,
+    "scheduler": "constant",
+    "microbatch_records": 64,
+    "gradient_accumulation_steps": 1,
+    "gradient_clip_norm": 1.0,
+    "compute_dtype": "float32",
+    "deterministic_algorithms": true,
+    "data_workers": 0,
+    "shuffle": "seeded-prompt-id-hash",
+    "trainable_parameter_count": 86016,
+    "greedy_ce_weight": 0.5,
+    "sampled_kl_weight": 0.5,
+    "predecessor_policy": "anchor-then-teacher-forced-target-candidate",
+    "greedy_objective": "cross-entropy-over-target-candidate-index",
+    "sampled_objective": "forward-kl-target-mass-renormalized-over-candidates",
+    "missing_target_policy": "exclude-slot-and-report-count",
+    "validation_metric": "mean-hard-tail-accepted-per-step",
+    "selection_policy": "choose-on-validation-reveal-test-once"
+  },
+  "export": {
+    "allowed_changed_tensors": ["candidate_selector.hidden_projection.weight"],
+    "adapter_tensors": {
+      "lora_A": {"shape": [16, 5120], "dtype": "F32"},
+      "lora_B": {"shape": [256, 16], "dtype": "F32"}
+    },
+    "merge_scale": 1.0,
+    "base_checkpoint_immutable": true
+  }
+}

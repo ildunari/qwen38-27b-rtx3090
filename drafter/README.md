@@ -95,6 +95,85 @@ Run the CPU-only checks with:
 $V drafter/tests/test_collect_prompts.py
 ```
 
+### Hidden-projection rank-16 selector experiment
+
+`selector_adaptation.py` is the CPU-only control plane for the first selector
+experiment. It does not capture traces or train on the GPU. It first inspects the
+actual local DFlash checkpoint and refuses to claim compatibility unless it finds
+`DFlash2DraftModel`, hidden size 5120, selector rank 256/top-k 16/block size 8,
+target taps 5/19/33/47/61, and the BF16 tensor
+`candidate_selector.hidden_projection.weight` with shape `[256, 5120]`. The
+checkpoint config and model hashes are retained in the plan.
+
+```bash
+$V drafter/selector_adaptation.py
+$V drafter/selector_adaptation.py --receipt /tmp/selector-plan.json
+```
+
+The default is a network-free, GPU-free dry-run. The optional mode-0600 receipt
+contains hashes, source-policy status, the exact capture contract, and three
+frozen seed runs (17, 29, 43), but no prompt text, local absolute paths,
+environment, headers, or credentials. Training remains ineligible until a trace
+passes the oracle gates.
+
+`selector_trace_schema.json` is the exact capture boundary. A future instrumented
+DFlash run must write one record per target verification step as uncompressed
+`.npy` arrays. It records stable prompt/source/split IDs, temperature, step and
+anchor IDs, raw BF16 hidden-state bits, k=16 candidates, unary and selector
+scores, proposal and target candidate log probabilities, realized tokens, valid
+slots, and accepted count. It must not write prompt/messages/content. The trace
+manifest pins both target and draft checkpoints, capture configuration, corpus
+receipt/manifest, source revisions, frozen 60/20/20 split map, and every shard's
+path, shape, byte size, and SHA-256. Validation uses memory maps and rejects path
+traversal, undeclared sources, drifted draft checkpoints, and prompt-bearing
+metadata.
+
+```bash
+$V drafter/selector_adaptation.py --trace-manifest /path/to/trace/manifest.json \
+  --receipt /tmp/selector-oracle.json
+```
+
+Before any training, the CPU oracle computes greedy acceptance from exact target
+membership in each slot's candidate set and sampled expected acceptance from the
+target probability mass captured by those candidates. On the bottom acceptance
+quartile it stops unless greedy oracle acceptance is at least 2.46 and at least
+20% over baseline, sampled oracle expectation is at least 2.29, and each
+temperature has at least eight distinct prompts. These are feasibility gates,
+not quality claims. Passing them permits—but does not perform—the three-seed,
+rank-16, alpha-16 training plan in `selector_adaptation_config.json`. That
+contract freezes FP32 AdamW, batch/accumulation, clipping, constant scheduling,
+deterministic algorithms, zero data workers, and prompt-ID-hash shuffling;
+the loss teacher-forces anchor/target predecessors, uses target-candidate CE for
+greedy rows and forward KL over renormalized target candidate mass for sampled
+rows, and reports every missing-target exclusion. Validation selects a seed and
+the test split is revealed once.
+
+An adapter artifact contains exactly F32 `lora_A[16,5120]` and
+`lora_B[256,16]`, plus base checkpoint, adaptation-config, trace-manifest, and
+seed provenance. Export defaults to planning only. `--apply-export` writes a new
+checkpoint atomically, leaves the base immutable, and verifies that the complete
+tensor set is unchanged and only
+`candidate_selector.hidden_projection.weight` differs:
+
+```bash
+$V drafter/selector_adaptation.py --adapter /path/to/adapter.safetensors \
+  --export /path/to/new-candidate
+$V drafter/selector_adaptation.py --adapter /path/to/adapter.safetensors \
+  --export /path/to/new-candidate --apply-export --receipt /tmp/export.json
+```
+
+Because the currently pinned mixed prompt corpus includes unresolved-license and
+CC-BY-NC sources, its plans and derived candidates remain
+personal-evaluation-only. This scaffolding does not promote an export or claim
+runtime compatibility. Capture, optimization, isolated quality evaluation, and
+serving integration remain separate reviewed stages.
+
+Run all selector CPU checks with:
+
+```bash
+$V drafter/tests/test_selector_adaptation.py
+```
+
 The downstream generation/capture commands below continue to consume
 `drafter/data/prompts.jsonl`; existing data is left untouched by default.
 
