@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
 
 SCRIPT = pathlib.Path(__file__).with_name("int8_spec_attn_load_ab.py")
@@ -75,10 +79,86 @@ class OfflineHarnessTests(unittest.TestCase):
         self.assertEqual(len(one["cases"]), 12)
         self.assertEqual(one["parity"]["byte_vs_packed"], "exact")
         self.assertEqual(
+            one["diagnosis"]["compiled_ir_evidence"]["current_byte_dot_k_width"],
+            4,
+        )
+        self.assertEqual(
+            one["diagnosis"]["compiled_ir_evidence"]["packed_int32_dot_k_width"],
+            2,
+        )
+        self.assertEqual(
             one["shape"]["scales"],
             "inline-fp32-alias-of-final-four-head-bytes",
         )
         self.assertNotIn("torch", sys.modules)
+
+    def test_atomic_receipt_replaces_complete_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = pathlib.Path(directory) / "nested" / "receipt.json"
+            MODULE._atomic_json(receipt, {"status": "running", "results": [1]})
+            MODULE._atomic_json(receipt, {"status": "failed", "results": [1, 2]})
+            self.assertEqual(
+                json.loads(receipt.read_text(encoding="utf-8")),
+                {"status": "failed", "results": [1, 2]},
+            )
+            self.assertEqual(list(receipt.parent.glob(".*.tmp-*")), [])
+
+    def test_gpu_run_requires_durable_output_before_importing_torch(self):
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--run", "--contexts", "1000"],
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--run requires --output", result.stderr)
+
+    def test_probe_classification_requires_successful_load_evidence(self):
+        exact = {"exact": True, "mismatch_count": 0}
+        different = {"exact": False, "mismatch_count": 1}
+        error = {"diagnostic_error": "compile failed"}
+        self.assertEqual(
+            MODULE.classify_probe_results(exact, exact, different),
+            "dot-layout-rounding",
+        )
+        self.assertEqual(
+            MODULE.classify_probe_results(different, exact, different),
+            "load-or-unpack-bytes-differ",
+        )
+        self.assertEqual(
+            MODULE.classify_probe_results(exact, exact, exact),
+            "post-dot-softmax-or-reduction-layout",
+        )
+        self.assertEqual(
+            MODULE.classify_probe_results(error, exact, different),
+            "inconclusive-probe-error",
+        )
+
+    def test_unexpected_gpu_error_keeps_durable_failure_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = pathlib.Path(directory) / "partial.json"
+            with mock.patch.object(
+                MODULE, "run_gpu", side_effect=RuntimeError("synthetic failure")
+            ):
+                with redirect_stdout(io.StringIO()):
+                    status = MODULE.main(
+                        [
+                            "--run",
+                            "--contexts",
+                            "1000",
+                            "--segments",
+                            "16",
+                            "--output",
+                            str(receipt),
+                        ]
+                    )
+            self.assertEqual(status, 1)
+            payload = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], "failed")
+            self.assertFalse(payload["passed"])
+            self.assertEqual(payload["failure"]["kind"], "unexpected-error")
+            self.assertEqual(payload["failure"]["error_type"], "RuntimeError")
+            self.assertEqual(payload["receipt_path"], str(receipt.resolve()))
+            self.assertIsInstance(payload["updated_unix"], float)
 
     def test_invalid_matrix_is_rejected(self):
         invalid = (

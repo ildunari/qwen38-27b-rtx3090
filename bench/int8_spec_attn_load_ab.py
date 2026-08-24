@@ -30,6 +30,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import pathlib
 import statistics
 import struct
@@ -133,6 +134,31 @@ def plan_payload(matrix: Iterable[Case]) -> dict[str, object]:
             "segments_16_vs_32_max_abs": 0.002,
             "segments_16_vs_32_mean_abs": 0.0002,
         },
+        "diagnosis": {
+            "observed_failure": {
+                "context": 1_000,
+                "segments": 16,
+                "max_abs": 0.0009765625,
+                "mean_abs": 6.038862920831889e-08,
+            },
+            "compiled_ir_evidence": {
+                "current_byte_dot_k_width": 4,
+                "packed_int32_dot_k_width": 2,
+                "current_byte_shared_bytes": 32_768,
+                "packed_int32_shared_bytes": 81_920,
+                "current_byte_ttgir_sha256": (
+                    "8de33d0f7f61c4ef2d7b8730ce16acc005220bf1dd8d53b43a893bd1ca4672a4"
+                ),
+                "packed_int32_ttgir_sha256": (
+                    "297a40f78acad37fd997cd30879fc8b382c67477074da94673b997b65d47d80b"
+                ),
+                "interpretation": (
+                    "Triton selected different dot operand layouts; bounded probes "
+                    "must prove unpacked bytes before attributing the output ULP to "
+                    "dot accumulation order"
+                ),
+            },
+        },
         "cases": rows,
         "provenance": {
             "benchmark": str(script),
@@ -141,6 +167,42 @@ def plan_payload(matrix: Iterable[Case]) -> dict[str, object]:
             "installed_kernel_sha256": _sha256(installed_kernel),
         },
     }
+
+
+def _atomic_json(path: pathlib.Path, payload: dict[str, object]) -> None:
+    """Durably replace a receipt without exposing a truncated intermediate file."""
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def classify_probe_results(
+    key_load: dict[str, object],
+    value_load: dict[str, object],
+    dot: dict[str, object],
+) -> str:
+    """Classify a mismatch without treating a failed probe as evidence."""
+    if any("diagnostic_error" in result for result in (key_load, value_load, dot)):
+        return "inconclusive-probe-error"
+    if not key_load.get("exact") or not value_load.get("exact"):
+        return "load-or-unpack-bytes-differ"
+    if not dot.get("exact"):
+        return "dot-layout-rounding"
+    return "post-dot-softmax-or-reduction-layout"
 
 
 def _install_gpu_kernel():
@@ -314,6 +376,139 @@ def _install_gpu_kernel():
         tl.store(part_m_ptr + pidx, m_i, mask=row_ok)
         tl.store(part_l_ptr + pidx, l_i, mask=row_ok)
 
+    @triton.jit
+    def load_unpack_probe(
+        byte_ptr,
+        word_ptr,
+        bt_ptr,
+        positions_ptr,
+        byte_out_ptr,
+        packed_out_ptr,
+        stride_bb,
+        stride_bs,
+        stride_bh,
+        stride_wb,
+        stride_ws,
+        stride_wh,
+        stride_bt,
+        NSAMPLES: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Dump both physical load paths before any floating-point operation."""
+        sample = tl.program_id(0)
+        kvh = tl.program_id(1)
+        position = tl.load(positions_ptr + sample)
+        block = tl.load(bt_ptr + position // BLOCK_SIZE)
+        slot = position % BLOCK_SIZE
+        d = tl.arange(0, D)
+        direct = tl.load(
+            byte_ptr
+            + block * stride_bb
+            + slot * stride_bs
+            + kvh * stride_bh
+            + d
+        ).to(tl.int16)
+        d4 = tl.arange(0, D // 4)
+        lane = tl.arange(0, 4)
+        words = tl.load(
+            word_ptr
+            + block * stride_wb
+            + slot * stride_ws
+            + kvh * stride_wh
+            + d4
+        ).to(tl.uint32)
+        unpacked_u8 = (words[:, None] >> (lane[None, :] * 8)) & 0xFF
+        unpacked_i32 = unpacked_u8.to(tl.int32)
+        unpacked = tl.where(
+            unpacked_i32 < 128, unpacked_i32, unpacked_i32 - 256
+        ).reshape(D).to(tl.int16)
+        base = (sample * H_KV + kvh) * D
+        tl.store(byte_out_ptr + base + d, direct)
+        tl.store(packed_out_ptr + base + d, unpacked)
+
+    @triton.jit
+    def dot_layout_probe(
+        q_ptr,
+        byte_ptr,
+        word_ptr,
+        bt_ptr,
+        tile_starts_ptr,
+        byte_score_ptr,
+        packed_score_ptr,
+        scale,
+        kv_len,
+        stride_qt,
+        stride_qh,
+        stride_bb,
+        stride_bs,
+        stride_bh,
+        stride_wb,
+        stride_ws,
+        stride_wh,
+        stride_bt,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        TILE: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Compare pre-softmax dots while retaining each source load layout."""
+        sample = tl.program_id(0)
+        kvh = tl.program_id(1)
+        row = tl.arange(0, BLOCK_M)
+        group = H_Q // H_KV
+        query_index = row // group
+        query_head = kvh * group + row % group
+        row_ok = query_index < QUERY_LEN
+        d = tl.arange(0, D)
+        q = tl.load(
+            q_ptr
+            + query_index[:, None] * stride_qt
+            + query_head[:, None] * stride_qh
+            + d[None, :],
+            mask=row_ok[:, None],
+            other=0.0,
+        )
+        qs = (q * scale).to(tl.bfloat16)
+        positions = tl.load(tile_starts_ptr + sample) + tl.arange(0, TILE)
+        valid = positions < kv_len
+        blocks = tl.load(
+            bt_ptr + positions // BLOCK_SIZE, mask=valid, other=0
+        )
+        slots = positions % BLOCK_SIZE
+        direct = tl.load(
+            byte_ptr
+            + blocks[:, None] * stride_bb
+            + slots[:, None] * stride_bs
+            + kvh * stride_bh
+            + d[None, :],
+            mask=valid[:, None],
+            other=0,
+        ).to(tl.bfloat16)
+        d4 = tl.arange(0, D // 4)
+        lane = tl.arange(0, 4)
+        words = tl.load(
+            word_ptr
+            + blocks[:, None] * stride_wb
+            + slots[:, None] * stride_ws
+            + kvh * stride_wh
+            + d4[None, :],
+            mask=valid[:, None],
+            other=0,
+        ).to(tl.uint32)
+        unpacked_u8 = (words[:, :, None] >> (lane[None, None, :] * 8)) & 0xFF
+        unpacked_i32 = unpacked_u8.to(tl.int32)
+        packed = tl.where(
+            unpacked_i32 < 128, unpacked_i32, unpacked_i32 - 256
+        ).reshape(TILE, D).to(tl.bfloat16)
+        direct_scores = tl.dot(qs, tl.trans(direct)).to(tl.float32)
+        packed_scores = tl.dot(qs, tl.trans(packed)).to(tl.float32)
+        base = (sample * H_KV + kvh) * BLOCK_M * TILE
+        offsets = row[:, None] * TILE + tl.arange(0, TILE)[None, :]
+        mask = row_ok[:, None]
+        tl.store(byte_score_ptr + base + offsets, direct_scores, mask=mask)
+        tl.store(packed_score_ptr + base + offsets, packed_scores, mask=mask)
+
     class PackedAttention:
         def __init__(self, *, num_segments: int, device: str):
             self.nseg = num_segments
@@ -389,7 +584,136 @@ def _install_gpu_kernel():
             )
             return out
 
-    return PackedAttention
+    def first_difference(left, right):
+        mismatch = left != right
+        count = int(mismatch.sum().item())
+        if not count:
+            return {"exact": True, "mismatch_count": 0}
+        first = mismatch.nonzero(as_tuple=False)[0]
+        coordinate = [int(value) for value in first.tolist()]
+        index = tuple(coordinate)
+        delta = (left.float() - right.float()).abs()
+        return {
+            "exact": False,
+            "mismatch_count": count,
+            "first_coordinate": coordinate,
+            "first_byte_value": float(left[index].item()),
+            "first_packed_value": float(right[index].item()),
+            "max_abs": float(delta.max().item()),
+            "mean_abs": float(delta.mean().item()),
+        }
+
+    def diagnostics(q, kc, vc, bt, context):
+        k32 = kc.view(torch.int32)
+        v32 = vc.view(torch.int32)
+        positions = sorted(
+            {
+                value
+                for value in (0, 1, 63, 64, 447, 479, 480, 511, context - 1)
+                if 0 <= value < context
+            }
+        )
+        position_tensor = torch.tensor(positions, device="cuda", dtype=torch.int32)
+        shape = (len(positions), H_KV, HEAD_DIM)
+
+        def probe_loads(cache, words):
+            direct = torch.empty(shape, device="cuda", dtype=torch.int16)
+            packed = torch.empty_like(direct)
+            load_unpack_probe[(len(positions), H_KV)](
+                cache,
+                words,
+                bt,
+                position_tensor,
+                direct,
+                packed,
+                cache.stride(0),
+                cache.stride(1),
+                cache.stride(2),
+                words.stride(0),
+                words.stride(1),
+                words.stride(2),
+                bt.stride(0),
+                NSAMPLES=len(positions),
+                D=HEAD_DIM,
+                BLOCK_SIZE=BLOCK_SIZE,
+                num_warps=4,
+            )
+            torch.cuda.synchronize()
+            return first_difference(direct, packed)
+
+        def guarded_probe(fn):
+            try:
+                return fn()
+            except Exception as error:
+                return {
+                    "diagnostic_error_type": type(error).__name__,
+                    "diagnostic_error": str(error),
+                }
+
+        key_result = guarded_probe(lambda: probe_loads(kc, k32))
+        value_result = guarded_probe(lambda: probe_loads(vc, v32))
+
+        tile_starts = sorted(
+            {
+                value
+                for value in (
+                    0,
+                    64,
+                    448,
+                    512,
+                    ((context - 1) // 64) * 64,
+                )
+                if value < context
+            }
+        )
+        tile_tensor = torch.tensor(tile_starts, device="cuda", dtype=torch.int32)
+        score_shape = (len(tile_starts), H_KV, 32, 64)
+        direct_scores = torch.empty(score_shape, device="cuda", dtype=torch.float32)
+        packed_scores = torch.empty_like(direct_scores)
+
+        def probe_dot():
+            dot_layout_probe[(len(tile_starts), H_KV)](
+                q,
+                kc,
+                k32,
+                bt,
+                tile_tensor,
+                direct_scores,
+                packed_scores,
+                HEAD_DIM**-0.5,
+                context,
+                q.stride(0),
+                q.stride(1),
+                kc.stride(0),
+                kc.stride(1),
+                kc.stride(2),
+                k32.stride(0),
+                k32.stride(1),
+                k32.stride(2),
+                bt.stride(0),
+                D=HEAD_DIM,
+                BLOCK_M=32,
+                TILE=64,
+                BLOCK_SIZE=BLOCK_SIZE,
+                num_warps=4,
+                num_stages=1,
+            )
+            torch.cuda.synchronize()
+            return first_difference(direct_scores, packed_scores)
+
+        dot_result = guarded_probe(probe_dot)
+        return {
+            "sample_positions": positions,
+            "tile_starts": tile_starts,
+            "key_load_unpack": key_result,
+            "value_load_unpack": value_result,
+            "pre_softmax_dot": dot_result,
+            "classification": classify_probe_results(
+                key_result, value_result, dot_result
+            ),
+        }
+
+    return PackedAttention, diagnostics
 
 
 def _cuda_time_us(torch, fn, warmups: int, iterations: int) -> float:
@@ -406,7 +730,12 @@ def _cuda_time_us(torch, fn, warmups: int, iterations: int) -> float:
     return begin.elapsed_time(end) * 1_000 / iterations
 
 
-def run_gpu(matrix: Sequence[Case], warmups: int, iterations: int) -> dict[str, object]:
+def run_gpu(
+    matrix: Sequence[Case],
+    warmups: int,
+    iterations: int,
+    receipt_path: pathlib.Path,
+) -> dict[str, object]:
     import torch
     from vllm.v1.attention.ops.spec_decode_attn import SpecDecodeAttention
 
@@ -414,9 +743,14 @@ def run_gpu(matrix: Sequence[Case], warmups: int, iterations: int) -> dict[str, 
         raise RuntimeError("CUDA is required for --run; use --plan for offline validation")
     torch.manual_seed(SEED)
     torch.cuda.manual_seed_all(SEED)
-    PackedAttention = _install_gpu_kernel()
+    PackedAttention, collect_diagnostics = _install_gpu_kernel()
     payload = plan_payload(matrix)
     payload["kind"] = "int8-spec-attn-load-ab-result"
+    payload["status"] = "running"
+    payload["passed"] = False
+    payload["results"] = []
+    payload["completed_cases"] = 0
+    payload["receipt_path"] = str(receipt_path.resolve())
     payload["runtime"] = {
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
@@ -426,6 +760,12 @@ def run_gpu(matrix: Sequence[Case], warmups: int, iterations: int) -> dict[str, 
     }
     results = []
     byte_outputs: dict[tuple[int, int], object] = {}
+
+    def checkpoint() -> None:
+        payload["updated_unix"] = time.time()
+        _atomic_json(receipt_path, payload)
+
+    checkpoint()
 
     for case in matrix:
         # Segment-count arms must see bit-identical inputs. Resetting per
@@ -493,6 +833,38 @@ def run_gpu(matrix: Sequence[Case], warmups: int, iterations: int) -> dict[str, 
         delta = (out_byte.float() - out_packed.float()).abs()
         max_abs = delta.max().item()
         mean_abs = delta.mean().item()
+        parity = {
+            "byte_vs_packed_exact": exact,
+            "byte_vs_packed_max_abs": max_abs,
+            "byte_vs_packed_mean_abs": mean_abs,
+        }
+        if not exact:
+            try:
+                probe = collect_diagnostics(q, kc, vc, bt, case.context)
+            except Exception as diagnostic_error:
+                probe = {
+                    "diagnostic_error_type": type(diagnostic_error).__name__,
+                    "diagnostic_error": str(diagnostic_error),
+                }
+            failed_row = {
+                **asdict(case),
+                **parity,
+                "status": "failed",
+                "diagnostics": probe,
+            }
+            results.append(failed_row)
+            payload["results"] = results
+            payload["status"] = "failed"
+            payload["failure"] = {
+                "kind": "byte-vs-packed-exact-parity",
+                "context": case.context,
+                "segments": case.segments,
+                "max_abs": max_abs,
+                "mean_abs": mean_abs,
+            }
+            payload["failed_case"] = asdict(case)
+            checkpoint()
+            return payload
         # ABBA reduces a stable ordering/thermal bias without mixing kernels
         # inside a timed interval. Report the median and retain raw samples.
         byte_samples = [
@@ -505,11 +877,6 @@ def run_gpu(matrix: Sequence[Case], warmups: int, iterations: int) -> dict[str, 
         byte_samples.append(_cuda_time_us(torch, byte_call, warmups, iterations))
         byte_us = statistics.median(byte_samples)
         packed_us = statistics.median(packed_samples)
-        if not exact:
-            raise AssertionError(
-                f"byte/packed parity failed at context={case.context} "
-                f"segments={case.segments}: max_abs={max_abs} mean_abs={mean_abs}"
-            )
         byte_outputs[(case.context, case.segments)] = out_byte.clone()
         results.append(
             {
@@ -521,11 +888,13 @@ def run_gpu(matrix: Sequence[Case], warmups: int, iterations: int) -> dict[str, 
                     round(value, 3) for value in packed_samples
                 ],
                 "speedup": round(byte_us / packed_us, 6),
-                "byte_vs_packed_exact": exact,
-                "byte_vs_packed_max_abs": max_abs,
-                "byte_vs_packed_mean_abs": mean_abs,
+                **parity,
+                "status": "passed",
             }
         )
+        payload["results"] = results
+        payload["completed_cases"] = len(results)
+        checkpoint()
         del kc, vc, ks, vs, bt, q, cu, seqused, out_byte, out_packed, byte, packed
         torch.cuda.empty_cache()
 
@@ -544,14 +913,22 @@ def run_gpu(matrix: Sequence[Case], warmups: int, iterations: int) -> dict[str, 
         by_case[key32]["segments_16_vs_32_mean_abs"] = mean_abs
         by_case[key32]["segments_16_vs_32_tolerance_pass"] = ok
         if not ok:
-            raise AssertionError(
-                f"segment parity failed at context={context}: "
-                f"max_abs={max_abs} mean_abs={mean_abs}"
-            )
+            payload["results"] = results
+            payload["status"] = "failed"
+            payload["failure"] = {
+                "kind": "segments-16-vs-32-tolerance",
+                "context": context,
+                "max_abs": max_abs,
+                "mean_abs": mean_abs,
+            }
+            checkpoint()
+            return payload
 
     payload["results"] = results
     payload["passed"] = True
+    payload["status"] = "passed"
     payload["created_unix"] = time.time()
+    checkpoint()
     return payload
 
 
@@ -593,20 +970,43 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     matrix = cases(args.contexts, args.segments, args.query_len)
+    if args.run and args.output is None:
+        raise SystemExit("--run requires --output so partial failures are durable")
     if args.run and args.query_len != QUERY_LEN:
         raise SystemExit(
             f"candidate kernel currently attests the production d3 verify shape q={QUERY_LEN}"
         )
-    payload = (
-        plan_payload(matrix)
-        if args.plan
-        else run_gpu(matrix, args.warmups, args.iterations)
-    )
+    if args.plan:
+        payload = plan_payload(matrix)
+    else:
+        assert args.output is not None
+        try:
+            payload = run_gpu(
+                matrix, args.warmups, args.iterations, args.output
+            )
+        except Exception as error:
+            try:
+                payload = json.loads(args.output.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                payload = plan_payload(matrix)
+                payload["results"] = []
+                payload["completed_cases"] = 0
+            payload["kind"] = "int8-spec-attn-load-ab-result"
+            payload["status"] = "failed"
+            payload["passed"] = False
+            payload["receipt_path"] = str(args.output.resolve())
+            payload["updated_unix"] = time.time()
+            payload["failure"] = {
+                "kind": "unexpected-error",
+                "error_type": type(error).__name__,
+                "error": str(error),
+            }
+            _atomic_json(args.output, payload)
     encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    if args.output:
-        args.output.write_text(encoded, encoding="utf-8")
+    if args.output and args.plan:
+        _atomic_json(args.output, payload)
     sys.stdout.write(encoded)
-    return 0
+    return 0 if payload.get("status") != "failed" else 1
 
 
 if __name__ == "__main__":
