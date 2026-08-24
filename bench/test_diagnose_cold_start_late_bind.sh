@@ -4,11 +4,13 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 runner="$SCRIPT_DIR/diagnose_cold_start_late_bind.sh"
 helper="$SCRIPT_DIR/prepare_vllm_late_bind_overlay.py"
+cleanup_library="$SCRIPT_DIR/lib_bounded_process_cleanup.sh"
 
 bash -n "$runner"
 python3 -m py_compile "$helper"
+bash -n "$cleanup_library"
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck --exclude=SC2016,SC2024,SC2034 "$runner" "$0"
+  shellcheck --exclude=SC1091,SC2016,SC2024,SC2034 "$runner" "$0"
 fi
 test -x "$runner"
 test -x "$helper"
@@ -48,7 +50,7 @@ grep -Fq 'trap cleanup EXIT' "$runner"
 grep -Fq 'stop_capture_tree' "$runner"
 grep -Fq 'attest_descendant "$api_pid" "$candidate_pid"' "$runner"
 grep -Fq 'process-ancestry.json' "$runner"
-grep -Fq 'kill -KILL "$pid"' "$runner"
+grep -Fq 'bounded_stop_process_tree "$1" 20' "$runner"
 grep -Fq 'runtime_marker_lines' "$runner"
 grep -Fq 'qwen-cold-start-late-bind-cache.' "$runner"
 grep -Fq 'rm -rf -- "$candidate_cache_root"' "$runner"

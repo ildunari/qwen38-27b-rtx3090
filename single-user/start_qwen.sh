@@ -214,6 +214,52 @@ if [ -z "$VLLM_API_KEY" ] && [ -f "$REPO/api_key.txt" ]; then
   export VLLM_API_KEY="$(cat "$REPO/api_key.txt")"
 fi
 
+# Default-off production hook for the direct-frontend late-bind overlay. The
+# generated overlay shadows one exact vLLM source file and otherwise symlinks to
+# this venv. Agent Fabric owns generation/activation; startup re-verifies both
+# installed-source and instrumented hashes every time and fails closed on drift.
+case "${VLLM_DIRECT_LATE_BIND:-0}" in
+  0) ;;
+  1)
+    [ "$API_SERVERS" = 1 ] || {
+      echo "VLLM_DIRECT_LATE_BIND requires API_SERVERS=1" >&2
+      exit 1
+    }
+    [ "$CTX" = long ] && [ "$SPEC" = dflash2 ] && [ "$MAX_LEN" = 131072 ] || {
+      echo "VLLM_DIRECT_LATE_BIND production profile requires CTX=long, SPEC=dflash2, MAX_LEN=131072" >&2
+      exit 1
+    }
+    case " ${EXTRA_ARGS:-} " in
+      *" --enable-auto-tool-choice "*) ;;
+      *) echo "VLLM_DIRECT_LATE_BIND requires --enable-auto-tool-choice" >&2; exit 1 ;;
+    esac
+    case " ${EXTRA_ARGS:-} " in
+      *" --tool-call-parser qwen3_xml "*) ;;
+      *) echo "VLLM_DIRECT_LATE_BIND requires the qwen3_xml tool parser" >&2; exit 1 ;;
+    esac
+    case " ${EXTRA_ARGS:-} " in
+      *' --default-chat-template-kwargs={"reasoning_effort":"medium"} '*) ;;
+      *) echo "VLLM_DIRECT_LATE_BIND requires medium default reasoning" >&2; exit 1 ;;
+    esac
+    VLLM_LATE_BIND_OVERLAY_DIR=${VLLM_LATE_BIND_OVERLAY_DIR:?VLLM_LATE_BIND_OVERLAY_DIR is required}
+    VLLM_LATE_BIND_SOURCE_ROOT=${VLLM_LATE_BIND_SOURCE_ROOT:-$REPO/venv/lib/python3.12/site-packages/vllm}
+    VLLM_LATE_BIND_SOURCE_SHA256=cd4b83e85dc9d5aae808348d336e59b3064bee697012750d23c786de082a1c53
+    "$REPO/venv/bin/python" "$REPO/bench/prepare_vllm_late_bind_overlay.py" \
+      --verify --production --vllm-root "$VLLM_LATE_BIND_SOURCE_ROOT" \
+      --destination "$VLLM_LATE_BIND_OVERLAY_DIR" \
+      --expected-source-sha256 "$VLLM_LATE_BIND_SOURCE_SHA256" >/dev/null || {
+        echo "VLLM_DIRECT_LATE_BIND overlay verification failed" >&2
+        exit 1
+      }
+    export PYTHONPATH="$VLLM_LATE_BIND_OVERLAY_DIR${PYTHONPATH:+:$PYTHONPATH}"
+    echo "VLLM_DIRECT_LATE_BIND active source_sha256=$VLLM_LATE_BIND_SOURCE_SHA256" >&2
+    ;;
+  *)
+    echo "VLLM_DIRECT_LATE_BIND must be 0 or 1" >&2
+    exit 1
+    ;;
+esac
+
 exec venv/bin/vllm serve "$MODEL" \
   --served-model-name qwen3.8-27b \
   --host "$HOST" --port "$PORT" \

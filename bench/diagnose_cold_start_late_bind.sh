@@ -5,6 +5,8 @@ set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(dirname "$SCRIPT_DIR")"
 OVERLAY_HELPER="$SCRIPT_DIR/prepare_vllm_late_bind_overlay.py"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib_bounded_process_cleanup.sh"
 VLLM_ROOT="$REPO/venv/lib/python3.12/site-packages/vllm"
 LAUNCHER="$REPO/single-user/start_qwen.sh"
 MODEL="$REPO/models/Qwen3.8-27B-AEON-W4A16-AutoRound"
@@ -160,36 +162,7 @@ stop_process_group() {
 }
 
 stop_capture_tree() {
-  local root=$1 pid index=0 count any_live
-  local -a queue=("$root") descendants=()
-  while ((index < ${#queue[@]})); do
-    pid=${queue[$index]}
-    ((index += 1))
-    while read -r child; do
-      [[ "$child" =~ ^[1-9][0-9]*$ ]] || continue
-      queue+=("$child")
-      descendants+=("$child")
-    done < <(pgrep -P "$pid" 2>/dev/null || true)
-  done
-  for pid in "${descendants[@]}" "$root"; do
-    kill -TERM "$pid" 2>/dev/null || true
-  done
-  for ((count = 0; count < 20; count++)); do
-    any_live=false
-    for pid in "${descendants[@]}" "$root"; do
-      if kill -0 "$pid" 2>/dev/null; then any_live=true; break; fi
-    done
-    [[ "$any_live" == false ]] && break
-    sleep 0.1
-  done
-  for pid in "${descendants[@]}" "$root"; do
-    kill -KILL "$pid" 2>/dev/null || true
-  done
-  wait "$root" 2>/dev/null || true
-  sleep 0.1
-  for pid in "${descendants[@]}" "$root"; do
-    kill -0 "$pid" 2>/dev/null && return 1
-  done
+  bounded_stop_process_tree "$1" 20
 }
 
 attest_descendant() {

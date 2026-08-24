@@ -7,6 +7,7 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 HELPER = Path(__file__).with_name("prepare_vllm_late_bind_overlay.py")
@@ -75,6 +76,80 @@ class LateBindOverlayTest(unittest.TestCase):
             overlay.build_overlay(self.vllm, destination)
         with self.assertRaisesRegex(ValueError, "source is absent"):
             overlay.build_overlay(self.root / "missing", self.root / "other")
+
+    def test_production_overlay_is_pinned_and_verifiable(self) -> None:
+        source = self.vllm / overlay.API_SERVER
+        approved = overlay.sha256(source)
+        destination = self.root / "production"
+        with mock.patch.object(overlay, "APPROVED_SOURCE_SHA256", approved):
+            manifest = overlay.build_overlay(
+                self.vllm,
+                destination,
+                expected_source_sha256=approved,
+                production=True,
+            )
+        self.assertTrue(manifest["production_eligible"])
+        self.assertFalse(manifest["experimental"])
+        with mock.patch.object(overlay, "APPROVED_SOURCE_SHA256", approved):
+            verified = overlay.verify_overlay(
+                self.vllm,
+                destination,
+                expected_source_sha256=approved,
+                require_production=True,
+            )
+        self.assertEqual(verified["source_sha256"], approved)
+
+    def test_production_overlay_fails_closed_on_source_or_overlay_drift(self) -> None:
+        source = self.vllm / overlay.API_SERVER
+        approved = overlay.sha256(source)
+        with self.assertRaisesRegex(ValueError, "source-controlled approval"):
+            overlay.build_overlay(
+                self.vllm,
+                self.root / "wrong-source",
+                expected_source_sha256="0" * 64,
+                production=True,
+            )
+        with self.assertRaisesRegex(ValueError, "requires an expected"):
+            overlay.build_overlay(
+                self.vllm,
+                self.root / "unpinned",
+                production=True,
+            )
+        destination = self.root / "drift"
+        with mock.patch.object(overlay, "APPROVED_SOURCE_SHA256", approved):
+            overlay.build_overlay(
+                self.vllm,
+                destination,
+                expected_source_sha256=approved,
+                production=True,
+            )
+        source.write_text(source.read_text(encoding="utf-8") + "# drift\n", encoding="utf-8")
+        with mock.patch.object(overlay, "APPROVED_SOURCE_SHA256", approved):
+            with self.assertRaisesRegex(ValueError, "source drifted"):
+                overlay.verify_overlay(
+                    self.vllm,
+                    destination,
+                    expected_source_sha256=approved,
+                    require_production=True,
+                )
+
+        source.write_text(
+            "async def run_server(args, **uvicorn_kwargs):\n" + overlay.EARLY_BIND,
+            encoding="utf-8",
+        )
+        instrumented = destination / "vllm" / overlay.API_SERVER
+        instrumented.write_text(
+            instrumented.read_text(encoding="utf-8") + "# tampered\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(overlay, "APPROVED_SOURCE_SHA256", approved):
+            with self.assertRaisesRegex(ValueError, "instrumented overlay"):
+                overlay.verify_overlay(
+                    self.vllm,
+                    destination,
+                    expected_source_sha256=approved,
+                    require_production=True,
+                )
 
 
 if __name__ == "__main__":

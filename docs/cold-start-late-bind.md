@@ -55,3 +55,49 @@ Offline validation:
 python3 bench/test_prepare_vllm_late_bind_overlay.py
 bench/test_diagnose_cold_start_late_bind.sh
 ```
+
+## Production integration contract
+
+The live diagnostic established that late binding removes the cold-cache accept
+hang: the candidate kept port 18085 closed throughout engine initialization,
+then logged engine-ready before socket-bound and returned HTTP 200 immediately
+for both `/version` and `/health`. Production activation remains default-off.
+
+Agent Fabric should generate the overlay at its final, root-controlled runtime
+path while holding the model-router install lock:
+
+```bash
+cd /home/kosta/LocalDev/.worktrees/qwen38-27b-rtx3090/perf-4090-eval
+venv/bin/python bench/prepare_vllm_late_bind_overlay.py \
+  --production \
+  --vllm-root venv/lib/python3.12/site-packages/vllm \
+  --destination /var/lib/agent-fabric/model-router/vllm-late-bind-overlay \
+  --expected-source-sha256 cd4b83e85dc9d5aae808348d336e59b3064bee697012750d23c786de082a1c53
+```
+
+Generate directly at the final path; the shadow package contains absolute
+symlinks and its manifest attests the final Python path. Agent Fabric then sets
+both variables in the managed Qwen environment:
+
+```text
+VLLM_DIRECT_LATE_BIND=1
+VLLM_LATE_BIND_OVERLAY_DIR=/var/lib/agent-fabric/model-router/vllm-late-bind-overlay
+CTX=long
+SPEC=dflash2
+DFLASH_MAX_LEN=131072
+API_SERVERS=1
+EXTRA_ARGS=--enable-auto-tool-choice --tool-call-parser qwen3_xml --default-chat-template-kwargs={"reasoning_effort":"medium"}
+```
+
+`single-user/start_qwen.sh` verifies the installed source hash, manifest,
+instrumented hash, two runtime markers, direct single-worker topology, and
+source-controlled approved hash before prepending the overlay to `PYTHONPATH`.
+Any source/package drift fails before vLLM launches. This hook changes no model
+arguments: the managed route must retain `CTX=long`, `DFLASH_MAX_LEN=131072`,
+the medium reasoning template default, and the existing reasoning/tool parsers.
+
+Rollback is exact and does not edit the vLLM installation: remove
+`VLLM_DIRECT_LATE_BIND` from the managed environment and restart through the
+normal Agent Fabric rollback envelope. Preserve the generated overlay and its
+manifest with the deployment receipt until rollback verification completes;
+then it may be removed as a version-owned generated artifact.
