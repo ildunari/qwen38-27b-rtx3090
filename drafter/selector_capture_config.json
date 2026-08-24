@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "capture_id": "aeon-dflash-selector-trace-v1",
+  "prompt_limit": 48,
+  "temperatures": [0.0, 1.0],
+  "max_prompt_tokens": 4096,
+  "max_output_tokens": 192,
+  "max_steps_per_prompt": 48,
+  "max_records": 4608,
+  "max_trace_bytes": 268435456,
+  "records_per_shard": 256,
+  "depth": 3,
+  "selector_top_k": 16,
+  "lookup": false,
+  "sampling": {"top_p": 0.95, "top_k": 20},
+  "engine": {
+    "max_model_len": 8192,
+    "max_num_seqs": 1,
+    "max_num_batched_tokens": 2048,
+    "gpu_memory_utilization": 0.93,
+    "attention_backend": "FLASH_ATTN",
+    "kv_cache_dtype": "bfloat16",
+    "mamba_ssm_cache_dtype": "float16",
+    "enforce_eager": true,
+    "enable_prefix_caching": false
+  },
+  "estimated_gpu_outage_minutes": {"low": 20, "high": 35}
+}

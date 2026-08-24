@@ -90,6 +90,7 @@ class SelectorAdaptationTests(unittest.TestCase):
                 "corpus_use_policy": "personal-evaluation-only",
                 "target_checkpoint": {"config_sha256": digest, "model_sha256": digest},
                 "draft_checkpoint": dict(checkpoint), "capture_config_sha256": digest,
+                "capture_runner_config_sha256": digest,
                 "sources": [{"index": 0, "id": "fixture", "revision": "d" * 40}],
                 "splits": {"0": "train", "1": "validation", "2": "test"},
                 "shards": [{"path": shard.name, "arrays": arrays}],

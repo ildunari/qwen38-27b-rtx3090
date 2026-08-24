@@ -193,7 +193,10 @@ def validate_trace_manifest(
         raise ValueError("trace manifest schema mismatch")
     if manifest["corpus_use_policy"] not in {"personal-evaluation-only", "production-eligible"}:
         raise ValueError("trace manifest has invalid corpus use policy")
-    for key in ("corpus_manifest_sha256", "corpus_receipt_sha256", "capture_config_sha256"):
+    for key in (
+        "corpus_manifest_sha256", "corpus_receipt_sha256", "capture_config_sha256",
+        "capture_runner_config_sha256",
+    ):
         _require_sha256(manifest[key], key)
     if adaptation_config_sha256 and manifest["capture_config_sha256"] != adaptation_config_sha256:
         raise ValueError("trace capture config does not match the inspected adaptation contract")

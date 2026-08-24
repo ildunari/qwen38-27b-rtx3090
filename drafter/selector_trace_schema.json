@@ -23,7 +23,8 @@
   },
   "manifest_required": [
     "trace_schema", "corpus_manifest_sha256", "corpus_receipt_sha256", "corpus_use_policy",
-    "target_checkpoint", "draft_checkpoint", "capture_config_sha256", "sources", "splits", "shards"
+    "target_checkpoint", "draft_checkpoint", "capture_config_sha256",
+    "capture_runner_config_sha256", "sources", "splits", "shards"
   ],
   "shard_contract": "each shard is a directory of uncompressed .npy files; manifest records exact relative path, dtype, shape, byte size, and sha256"
 }

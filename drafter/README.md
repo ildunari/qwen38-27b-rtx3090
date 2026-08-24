@@ -187,6 +187,56 @@ Run all selector CPU checks with:
 $V drafter/tests/test_selector_adaptation.py
 ```
 
+#### Real trace capture (deferred GPU stage)
+
+`selector_trace_capture.py` is the bounded execution path for producing that
+schema. Its default remains a read-only CPU plan:
+
+```bash
+$V drafter/selector_trace_capture.py
+$V drafter/selector_trace_capture.py --receipt /tmp/selector-capture-plan.json
+```
+
+The plan statically verifies the three installed vLLM source surfaces it must
+observe and hashes them, selects 48 corpus prompts deterministically across all
+three eligible sources and all frozen splits, and reports 96 requests (greedy
+and temperature 1), a 4,608-record ceiling, 256 MiB trace ceiling, 159,045,120
+raw-byte worst case, and an estimated 20–35 minute GPU outage. Planning does not
+import a model, use the GPU/network, write a trace, stop a service, or alter
+site-packages.
+
+The actual run is deliberately deferred until the active topology experiment
+and RC evaluations have finished and an external operator has stopped the
+production model service:
+
+```bash
+$V drafter/selector_trace_capture.py --apply --production-stopped
+```
+
+Apply mode is a single-request, eager, lookup-off DFlash2 run with depth 3 and
+k=16. A source-controlled in-memory overlay observes the selector proposal and
+the following rejection-verification event; it never patches files on disk.
+The overlay is restored in `finally`, and process exit is the crash rollback.
+The capture itself does not manage, restart, or modify the production service.
+
+Every record contains prompt ID, source index, split, temperature, and numeric
+selector/verifier tensors only—never messages or prompt text. Prompt tokens are
+bounded at 4,096, output at 192, and verified steps at 48 per prompt. Each
+256-record `.npy` shard is written to a private temporary directory, hashed and
+size-checked, then atomically renamed; the mode-0600 progress receipt is replaced
+after every shard. The final manifest hashes the corpus receipt, resolved corpus
+manifest, adaptation/capture/schema configs, overlay and installed source files,
+both checkpoints and every emitted array. A failed run retains only completed
+atomic shards and a bounded failure receipt.
+
+Offline coverage includes exact-schema replay, mmap validation, record/byte
+ceilings, deterministic source/split selection, static installed-source checks,
+and adversarial overlay rollback:
+
+```bash
+$V drafter/tests/test_selector_trace_capture.py
+```
+
 The downstream generation/capture commands below continue to consume
 `drafter/data/prompts.jsonl`; existing data is left untouched by default.
 
