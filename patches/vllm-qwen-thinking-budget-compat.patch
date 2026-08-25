@@ -1,0 +1,92 @@
+Translate Qwen-compatible thinking controls to vLLM's native request field.
+
+OpenMinis and DashScope-compatible clients send `thinking_budget`, while vLLM
+0.27.1 implements the limiter as `thinking_token_budget`. Accept both root and
+nested `extra_body` spellings. When a harness requests the route's medium
+reasoning policy without an explicit budget, apply the same 14,336-token budget
+used by OpenMinis. Explicit native and Qwen budgets always win; explicit
+thinking disablement never acquires a default budget. The limiter remains
+guarded by vLLM's supported-runner validation; this patch does not claim V2
+model-runner support.
+
+Apply from the installed vllm package directory:
+  patch -p1 -d venv/lib/python3.12/site-packages/vllm < patches/vllm-qwen-thinking-budget-compat.patch
+
+--- a/entrypoints/openai/chat_completion/protocol.py
++++ b/entrypoints/openai/chat_completion/protocol.py
+@@ -255,6 +255,8 @@
+         ),
+     )
+     thinking_token_budget: ThinkingTokenBudget = None
++    thinking_budget: ThinkingTokenBudget = None
++    enable_thinking: bool | None = None
+     include_reasoning: bool = True
+     parallel_tool_calls: bool | None = True
+ 
+@@ -734,6 +736,66 @@
+         )
+ 
+     @model_validator(mode="before")
++    @classmethod
++    def translate_qwen_thinking_controls(cls, data):
++        if not isinstance(data, dict):
++            return data
++        data = dict(data)
++        extra_body = data.get("extra_body")
++        if not isinstance(extra_body, dict):
++            extra_body = {}
++
++        chat_template_kwargs = dict(data.get("chat_template_kwargs") or {})
++        explicit_budget = any(
++            value is not None
++            for value in (
++                data.get("thinking_token_budget"),
++                data.get("thinking_budget"),
++                extra_body.get("thinking_token_budget"),
++                extra_body.get("thinking_budget"),
++            )
++        )
++        if data.get("thinking_token_budget") is None:
++            for candidate in (
++                data.get("thinking_budget"),
++                extra_body.get("thinking_token_budget"),
++                extra_body.get("thinking_budget"),
++            ):
++                if candidate is not None:
++                    data["thinking_token_budget"] = candidate
++                    break
++
++        explicit_enable = data.get("enable_thinking")
++        if explicit_enable is None:
++            explicit_enable = extra_body.get("enable_thinking")
++        if explicit_enable is not None:
++            data["enable_thinking"] = bool(explicit_enable)
++            chat_template_kwargs.setdefault(
++                "enable_thinking", bool(explicit_enable)
++            )
++
++        effort = data.get("reasoning_effort")
++        if effort is None:
++            effort = chat_template_kwargs.get("reasoning_effort")
++        if explicit_enable is not None:
++            thinking_enabled = bool(explicit_enable)
++        elif "enable_thinking" in chat_template_kwargs:
++            thinking_enabled = bool(chat_template_kwargs["enable_thinking"])
++        else:
++            thinking_enabled = effort is not None and effort != "none"
++
++        if (
++            not explicit_budget
++            and thinking_enabled
++            and effort in (None, "medium")
++        ):
++            data["thinking_token_budget"] = 14336
++
++        if chat_template_kwargs:
++            data["chat_template_kwargs"] = chat_template_kwargs
++        return data
++
++    @model_validator(mode="before")
+     @classmethod
+     def validate_response_format(cls, data):
+         response_format = data.get("response_format")

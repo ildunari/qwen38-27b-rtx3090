@@ -261,6 +261,28 @@ curl http://localhost:18020/v1/chat/completions \
 Qwen recommends temperature 0.7 / top_p 0.8 for instruct mode, and 1.0 / 0.95
 with thinking enabled (the default).
 
+### Bounded reasoning on the V2 runner
+
+Upstream vLLM 0.27.1 rejects `thinking_token_budget` on the V2 runner, which
+means DFlash2 cannot natively enforce an agent harness's reasoning budget. This
+repo includes an optional composed overlay for that deployment profile:
+
+- `bench/prepare_vllm_qwen_budget_overlay.py` builds and verifies the overlay;
+- `patches/vllm-qwen-thinking-budget-compat.patch` normalizes OpenAI-style
+  `thinking_token_budget` and Qwen-style `thinking_budget` request fields;
+- `patches/vllm-v2-thinking-budget-runner.patch` forces Qwen's `</think>` token
+  at the budget boundary without ending the completion;
+- `bench/qwen_thinking_budget_protocol_probe.py` and
+  `bench/qwen_v2_thinking_budget_sampler_probe.py` verify the protocol and CUDA
+  sampler seams; and
+- `bench/agent_reasoning_canary.py` verifies that a real agent correction exits
+  reasoning and reaches a schema-valid tool call.
+
+The launcher verifies both the base late-bind manifest and the Qwen budget
+manifest before adding the overlay to `PYTHONPATH`; source or patch drift fails
+closed. Medium resolves to 14,336 reasoning tokens only when thinking is enabled
+and no explicit budget is supplied.
+
 To check the numbers on your own card: `bash verify.sh` (also probes the live
 server and prints which attention backend and KV pool it came up with), then
 `bash bench/run_benchmarks.sh batch` or `... single` reproduces the tables
