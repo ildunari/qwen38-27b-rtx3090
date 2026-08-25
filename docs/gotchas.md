@@ -102,9 +102,14 @@ Things that each cost us hours, in rough order of pain. Worth skimming before yo
     of its pool or dies mid-request. `patches/hybrid-kv-groups-v2-cudagraph.patch`
     fixes the first two; for the third, pin the pool in bytes
     (`--kv-cache-memory`, what `KV_MEM` does) instead of tuning utilization. That
-    runner also answers `thinking_token_budget` with 400, and the first request
-    after a cold start JIT-compiles four Triton kernels (~5 s once; cached in
-    `~/.triton`).
+    runner in upstream vLLM 0.27.1 also answers `thinking_token_budget` with
+    400. Agent deployments that need DFlash2 plus bounded reasoning can layer
+    `patches/vllm-qwen-thinking-budget-compat.patch` and
+    `patches/vllm-v2-thinking-budget-runner.patch` with
+    `bench/prepare_vllm_qwen_budget_overlay.py`. The generated overlay is
+    hash-verified at every start and forces Qwen's single-token `</think>` at
+    the requested boundary. The first request after a cold start JIT-compiles
+    four Triton kernels (~5 s once; cached in `~/.triton`).
 19. **`INT8_LAYERS=.` needs `GPU_UTIL=0.95`.** Quantizing the activations of every linear
     layer (rather than just the MLP) is worth ~11% throughput — 1,042 vs 942 tok/s at 64
     concurrent — but the extra per-layer scratch no longer fits batch mode's 0.972: the

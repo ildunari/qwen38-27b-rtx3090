@@ -1,0 +1,177 @@
+--- a/v1/engine/input_processor.py
++++ b/v1/engine/input_processor.py
+@@ -118,12 +118,6 @@
+                         "not configured. Please set --reasoning-parser "
+                         "and/or --reasoning-config to use thinking_token_budget."
+                     )
+-                if self.use_v2_model_runner:
+-                    raise VLLMValidationError(
+-                        "thinking_token_budget is not yet supported by the V2 "
+-                        "model runner. Run vLLM with VLLM_USE_V2_MODEL_RUNNER=0 "
+-                        "to use thinking_token_budget."
+-                    )
+         elif isinstance(params, PoolingParams):
+             supported_pooling_tasks = [
+                 task for task in supported_tasks if task in POOLING_TASKS
+--- a/v1/worker/gpu/model_runner.py
++++ b/v1/worker/gpu/model_runner.py
+@@ -361,6 +361,7 @@
+                 logprobs_mode=self.model_config.logprobs_mode,
+                 num_speculative_tokens=self.decode_query_len,
+                 use_fp64_gumbel=self.model_config.use_fp64_gumbel,
++                reasoning_config=self.vllm_config.reasoning_config,
+             )
+             custom = self.model_state.custom_sampler(self.sampler)
+ 
+@@ -1192,6 +1193,13 @@
+                 self.speculator.draft_logits,
+             )
+ 
++        assert self.sampler is not None
++        self.sampler.update_thinking_state(
++            input_batch.idx_mapping,
++            sampler_output.sampled_token_ids,
++            sampler_output.num_sampled,
++        )
++
+         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+ 
+     def postprocess_sampled(
+--- a/v1/worker/gpu/sample/sampler.py
++++ b/v1/worker/gpu/sample/sampler.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++from typing import TYPE_CHECKING
++
+ import numpy as np
+ import torch
+ 
+@@ -26,6 +28,9 @@
+ from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
+ from vllm.v1.worker.gpu.states import RequestState
+ 
++if TYPE_CHECKING:
++    from vllm.config.reasoning import ReasoningConfig
++
+ 
+ class Sampler:
+     def __init__(
+@@ -37,6 +42,7 @@
+         logprobs_mode: LogprobsMode = "raw_logprobs",
+         num_speculative_tokens: int = 1,
+         use_fp64_gumbel: bool = False,
++        reasoning_config: "ReasoningConfig | None" = None,
+     ):
+         self.logprobs_mode = logprobs_mode
+         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
+@@ -50,6 +56,21 @@
+         self.logprob_token_ids_state = LogprobTokenIdsState(max_num_reqs, device)
+         self.num_speculative_tokens = num_speculative_tokens
+         self.use_flashinfer = flashinfer_sampler_supported()
++        self.thinking_budgets = np.full(max_num_reqs, -1, dtype=np.int64)
++        self.thinking_budgets_gpu = torch.full(
++            (max_num_reqs,), -1, dtype=torch.int64, device=device
++        )
++        self.thinking_active_gpu = torch.zeros(
++            max_num_reqs, dtype=torch.bool, device=device
++        )
++        end_ids = (
++            reasoning_config.reasoning_end_token_ids
++            if reasoning_config is not None and reasoning_config.enabled
++            else None
++        )
++        # The V2 compatibility hook deliberately supports only a single-token
++        # reasoning delimiter. Qwen3.5 uses one; fail closed for other parsers.
++        self.thinking_end_token_id = end_ids[0] if end_ids and len(end_ids) == 1 else None
+ 
+     def add_request(
+         self, req_idx: int, prompt_len: int, sampling_params: SamplingParams
+@@ -59,6 +80,66 @@
+         self.logit_bias_state.add_request(req_idx, prompt_len, sampling_params)
+         self.bad_words_state.add_request(req_idx, sampling_params)
+         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
++        budget = sampling_params.thinking_token_budget
++        if budget is not None and self.thinking_end_token_id is None:
++            raise ValueError(
++                "V2 thinking budgets require a single-token reasoning end delimiter"
++            )
++        budget_value = -1 if budget is None else budget
++        self.thinking_budgets[req_idx] = budget_value
++        self.thinking_budgets_gpu[req_idx] = budget_value
++        self.thinking_active_gpu[req_idx] = budget is not None
++
++    def update_thinking_state(
++        self,
++        idx_mapping: torch.Tensor,
++        sampled_token_ids: torch.Tensor,
++        num_sampled: torch.Tensor,
++    ) -> None:
++        """Mark requests whose accepted output closed the reasoning section."""
++        if self.thinking_end_token_id is None or sampled_token_ids.numel() == 0:
++            return
++        positions = torch.arange(
++            sampled_token_ids.shape[1], device=sampled_token_ids.device
++        )
++        valid = positions.unsqueeze(0) < num_sampled.unsqueeze(1)
++        ended = ((sampled_token_ids == self.thinking_end_token_id) & valid).any(dim=1)
++        self.thinking_active_gpu[idx_mapping] &= ~ended
++
++    def _apply_thinking_budget(
++        self,
++        logits: torch.Tensor,
++        expanded_idx_mapping: torch.Tensor,
++        idx_mapping_np: np.ndarray,
++        pos: torch.Tensor,
++        input_ids: torch.Tensor,
++    ) -> None:
++        """Force Qwen's reasoning-end token at the request's budget boundary."""
++        if self.thinking_end_token_id is None:
++            return
++        if not np.any(self.thinking_budgets[idx_mapping_np] >= 0):
++            return
++
++        prompt_len = self.req_states.prompt_len.gpu[expanded_idx_mapping]
++        output_count = pos - prompt_len + 1
++        budget = self.thinking_budgets_gpu[expanded_idx_mapping]
++        force = (
++            self.thinking_active_gpu[expanded_idx_mapping]
++            & (budget >= 0)
++            & (output_count >= budget)
++        )
++
++        # Target verification has one row per draft prefix. If a natural
++        # reasoning-end token appears in that prefix, do not inject another.
++        for req_idx in idx_mapping_np:
++            rows = expanded_idx_mapping == int(req_idx)
++            seen_end = torch.cumsum(
++                (input_ids[rows] == self.thinking_end_token_id).to(torch.int32), dim=0
++            ) > 0
++            force[rows] &= ~seen_end
++
++        logits[force] = float("-inf")
++        logits[force, self.thinking_end_token_id] = 0.0
+ 
+     def apply_staged_writes(self) -> None:
+         self.sampling_states.apply_staged_writes()
+@@ -181,6 +262,10 @@
+             expanded_local_pos,
+         )
+ 
++        self._apply_thinking_budget(
++            logits, expanded_idx_mapping, idx_mapping_np, pos, input_ids
++        )
++
+         # Apply temperature in place.
+         self.sampling_states.apply_temperature(
+             logits, expanded_idx_mapping, idx_mapping_np
+@@ -204,6 +289,8 @@
+             return True
+         if np.any(self.bad_words_state.num_bad_words.np[idx_mapping_np] > 0):
+             return True
++        if np.any(self.thinking_budgets[idx_mapping_np] >= 0):
++            return True
+ 
+         states = self.sampling_states
+         temperatures = states.temperature.np[idx_mapping_np]

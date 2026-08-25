@@ -62,6 +62,8 @@ API_SERVERS=${API_SERVERS:-1}
 #           would not otherwise fit, not for speed (see docs/long-context.md).
 CTX=${CTX:-fast}
 # SPEC=mtp (default): Qwen's own MTP head, k drafts chained (the numbers above).
+# SPEC=ngram: V1-compatible prompt-lookup drafting; no extra model weights and
+#   especially useful when an agent reproduces code or text from its context.
 # SPEC=dflash2: the DFlash2 block drafter (incoai/Qwen3.8-27B-DFlash2, requantized
 #   to W4A16 by this repo: prepare/fetch_dflash2.py), 7 drafts in ONE non-autoregressive
 #   pass + a path selector; runs on vLLM's V2 model runner
@@ -183,10 +185,27 @@ if [ "$SPEC" = "dflash2" ]; then
   # The V2 model runner captures decode graphs in multiples of k+1 tokens: cover MAX_SEQS requests.
   CG=${CG:-$((MAX_SEQS * (DRAFT_TOKENS + 1)))}
   [ -n "$KV_MEM" ] && EXTRA_ARGS="--kv-cache-memory=$KV_MEM ${EXTRA_ARGS}"
+elif [ "$SPEC" = "off" ]; then
+  MAX_SEQS=${MAX_SEQS:-8}
+  CG=${CG:-32}
+  SPEC_CFG=""
+elif [ "$SPEC" = "ngram" ]; then
+  MAX_SEQS=${MAX_SEQS:-8}
+  CG=${CG:-32}
+  # CPU prompt lookup is not one of vLLM V1's async-compatible speculative
+  # methods. Keep the scheduler synchronous; the GPU n-gram method is separate.
+  ASYNC_SCHED=${ASYNC_SCHED:-0}
+  SPEC_CFG="{\"method\":\"ngram\",\"num_speculative_tokens\":${DRAFT_TOKENS:-4},\"prompt_lookup_min\":${NGRAM_MIN:-2},\"prompt_lookup_max\":${NGRAM_MAX:-4}}"
 else
   MAX_SEQS=${MAX_SEQS:-8}
   SPEC_CFG="{\"method\":\"mtp\",\"num_speculative_tokens\":$DRAFT_TOKENS,\"draft_sample_method\":\"${DRAFT_SAMPLE:-probabilistic}\"}"
   CG=${CG:-32}
+fi
+
+if [ -n "$SPEC_CFG" ]; then
+  SPEC_ARGS=(--speculative-config "$SPEC_CFG")
+else
+  SPEC_ARGS=()
 fi
 
 # PREFIX_CACHE=1: reuse the KV of a shared prompt prefix across requests, and resume the
@@ -225,10 +244,23 @@ case "${VLLM_DIRECT_LATE_BIND:-0}" in
       echo "VLLM_DIRECT_LATE_BIND requires API_SERVERS=1" >&2
       exit 1
     }
-    [ "$CTX" = long ] && [ "$SPEC" = dflash2 ] && [ "$MAX_LEN" = 131072 ] || {
-      echo "VLLM_DIRECT_LATE_BIND production profile requires CTX=long, SPEC=dflash2, MAX_LEN=131072" >&2
-      exit 1
-    }
+    case "$CTX:$SPEC:$MAX_LEN" in
+      long:dflash2:131072|fast:dflash2:65536) ;;
+      fast:off:64000|fast:off:65536|fast:ngram:64000|fast:ngram:65536)
+        [ "${VLLM_USE_V2_MODEL_RUNNER:-1}" = 0 ] || {
+          echo "VLLM_DIRECT_LATE_BIND guarded V1 profile requires VLLM_USE_V2_MODEL_RUNNER=0" >&2
+          exit 1
+        }
+        [ -f "${VLLM_LATE_BIND_OVERLAY_DIR:-}/qwen-thinking-budget-overlay-manifest.json" ] || {
+          echo "VLLM_DIRECT_LATE_BIND guarded V1 profile requires the Qwen thinking-budget compatibility overlay" >&2
+          exit 1
+        }
+        ;;
+      *)
+        echo "VLLM_DIRECT_LATE_BIND production profile requires long:dflash2:131072, fast:dflash2:65536, or guarded fast:off/ngram at 64000/65536" >&2
+        exit 1
+        ;;
+    esac
     case " ${EXTRA_ARGS:-} " in
       *" --enable-auto-tool-choice "*) ;;
       *) echo "VLLM_DIRECT_LATE_BIND requires --enable-auto-tool-choice" >&2; exit 1 ;;
@@ -251,6 +283,24 @@ case "${VLLM_DIRECT_LATE_BIND:-0}" in
         echo "VLLM_DIRECT_LATE_BIND overlay verification failed" >&2
         exit 1
       }
+    if [ -f "$VLLM_LATE_BIND_OVERLAY_DIR/qwen-thinking-budget-overlay-manifest.json" ]; then
+      VLLM_QWEN_BUDGET_PATCH=${VLLM_QWEN_BUDGET_PATCH:-$REPO/patches/vllm-qwen-thinking-budget-compat.patch}
+      QWEN_VERIFY_ARGS=(
+        --verify
+        --vllm-root "$VLLM_LATE_BIND_SOURCE_ROOT"
+        --destination "$VLLM_LATE_BIND_OVERLAY_DIR"
+        --patch "$VLLM_QWEN_BUDGET_PATCH"
+      )
+      if [ "${VLLM_USE_V2_MODEL_RUNNER:-1}" = 1 ]; then
+        VLLM_QWEN_V2_RUNNER_PATCH=${VLLM_QWEN_V2_RUNNER_PATCH:-$REPO/patches/vllm-v2-thinking-budget-runner.patch}
+        QWEN_VERIFY_ARGS+=(--runner-patch "$VLLM_QWEN_V2_RUNNER_PATCH")
+      fi
+      "$REPO/venv/bin/python" "$REPO/bench/prepare_vllm_qwen_budget_overlay.py" \
+        "${QWEN_VERIFY_ARGS[@]}" >/dev/null || {
+          echo "VLLM_DIRECT_LATE_BIND Qwen budget overlay verification failed" >&2
+          exit 1
+        }
+    fi
     export PYTHONPATH="$VLLM_LATE_BIND_OVERLAY_DIR${PYTHONPATH:+:$PYTHONPATH}"
     echo "VLLM_DIRECT_LATE_BIND active source_sha256=$VLLM_LATE_BIND_SOURCE_SHA256" >&2
     ;;
@@ -272,7 +322,7 @@ exec venv/bin/vllm serve "$MODEL" \
   --mamba-ssm-cache-dtype float16 \
   ${ASYNC_ARGS} \
   --max-num-batched-tokens 2048 \
-  --speculative-config "$SPEC_CFG" \
+  "${SPEC_ARGS[@]}" \
   --compilation-config "{\"max_cudagraph_capture_size\":$CG,\"custom_ops\":[\"+rms_norm\",\"+silu_and_mul\"]}" \
   --reasoning-parser qwen3 \
   ${EXTRA_ARGS}
